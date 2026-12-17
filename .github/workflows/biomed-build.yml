@@ -1,0 +1,37 @@
+name: Build BioMed Gallery
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [biomed-vision]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK
+        run: |
+          sdkmanager "platforms;android-37.1"
+
+      - name: Build BioMed APK
+        working-directory: Android/src
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BioMed-Gallery
+          path: Android/src/app/build/outputs/apk/debug/*.apk
+          retention-days: 7

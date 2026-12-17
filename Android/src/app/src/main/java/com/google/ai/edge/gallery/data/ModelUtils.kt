@@ -34,6 +34,9 @@ val Model.isForTestOnly: Boolean
  * capabilities and whether it is restricted to the "Test it" task ([isForTestOnly]).
  */
 fun Model.getTargetTaskIdsForImportedModel(): Set<String> {
+  if (name.contains("embeddinggemma-biomed-text-vision-440m", ignoreCase = true)) {
+    return setOf(BuiltInTaskId.SMART_ALBUM)
+  }
   if (isForTestOnly) {
     return setOf(BuiltInTaskId.LLM_TEST)
   }
