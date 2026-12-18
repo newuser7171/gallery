@@ -17,12 +17,16 @@
 package com.google.ai.edge.gallery.customtasks.medicalai
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import com.google.ai.edge.gallery.common.ImageUtils
 import com.google.ai.edge.gallery.data.Accelerator
 import com.google.ai.edge.gallery.data.ConfigKeys
@@ -33,7 +37,8 @@ import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.litertlm.Content
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.File
+import java.io.IOException
+import java.util.UUID
 import javax.inject.Inject
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.TimeSource
@@ -43,6 +48,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -65,6 +71,58 @@ data class GeneratedAnswer(
   val kind: String,
   val passagesUsed: Int,
   val seconds: Double?,
+)
+
+/** One image in the knowledge-pack review list. Editing the label makes it a user label. */
+data class ReviewImage(val entry: PackEntry, val include: Boolean = true)
+
+data class ReviewDocument(val entry: PackEntry, val include: Boolean = true)
+
+/** A scanned knowledge pack waiting for the user to review labels and start the import. */
+data class PackReview(
+  val archiveUri: String,
+  val archiveName: String,
+  val archiveSizeBytes: Long?,
+  val scan: PackScanResult,
+  val images: List<ReviewImage>,
+  val documents: List<ReviewDocument>,
+  val unverifiedOnly: Boolean = false,
+) {
+  val selectedImages: Int
+    get() = images.count { it.include }
+
+  val selectedDocuments: Int
+    get() = documents.count { it.include }
+
+  val unverifiedSelected: Int
+    get() = images.count { it.include && it.entry.labelOrigin == LabelOrigin.DERIVED }
+
+  val blankLabels: Int
+    get() = images.count { it.include && it.entry.label.isNullOrBlank() }
+}
+
+/** Live counters published by the import worker. */
+data class PackImportProgress(
+  val phase: String = KnowledgePackImportWorker.PHASE_PREPARING,
+  val done: Int = 0,
+  val total: Int = 0,
+  val documents: Int = 0,
+  val passages: Int = 0,
+  val images: Int = 0,
+  val duplicates: Int = 0,
+  val resumed: Int = 0,
+  val failed: Int = 0,
+  val current: String = "",
+)
+
+data class PackImportUi(
+  val scanning: Boolean = false,
+  val scanEntries: Int = 0,
+  val review: PackReview? = null,
+  val running: Boolean = false,
+  val runningArchive: String = "",
+  val progress: PackImportProgress = PackImportProgress(),
+  val summary: ImportSummary? = null,
 )
 
 data class MedicalAiUiState(
@@ -91,6 +149,7 @@ data class MedicalAiUiState(
   val imageItemCount: Int = 0,
   val staleCount: Int = 0,
   val memory: MemorySnapshot? = null,
+  val pack: PackImportUi = PackImportUi(),
 )
 
 @HiltViewModel
@@ -98,7 +157,9 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
   ViewModel() {
 
   private val settingsStore = MedicalAiSettingsStore(context)
-  private val kb = MedicalKnowledgeBase(context)
+  private val kb = MedicalKnowledgeBase.get(context)
+  private val packStore = PackImportStore(context)
+  private val packPrefs = context.getSharedPreferences("medical_ai_pack_import", Context.MODE_PRIVATE)
 
   private val _uiState = MutableStateFlow(MedicalAiUiState(settings = settingsStore.load()))
   val uiState: StateFlow<MedicalAiUiState> = _uiState.asStateFlow()
@@ -109,12 +170,15 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
   private var job: Job? = null
   private var lastAction: (() -> Unit)? = null
   private var ignoreMemoryCheckOnce = false
+  private var scanJob: Job? = null
+  private var lastWorkState: WorkInfo.State? = null
 
   init {
     val s = _uiState.value.settings
     MedicalEngineCoordinator.attach(context, s.releaseInBackground)
     MedicalEngineCoordinator.useTaskPrompts = s.useTaskPrompts
     refreshMemory()
+    observePackImport()
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -310,10 +374,16 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
     if (uris.isEmpty()) return
     launchJob("Indexing documents…") {
       val emb = requireEmbedding()
-      val maxChars = (_uiState.value.settings.embeddingMaxInputTokens * 3 - 80).coerceIn(300, 1600)
+      val maxChars = emb.maxPassageChars
       var totalPassages = 0
       val skippedNotes = mutableListOf<String>()
+      var duplicates = 0
       for ((docIndex, uri) in uris.withIndex()) {
+        val sha = withContext(Dispatchers.IO) { MedicalInputs.sha256(context, uri) }
+        if (withContext(Dispatchers.IO) { kb.findImportedFile(sha) } != null) {
+          duplicates++
+          continue
+        }
         val doc = withContext(Dispatchers.IO) { MedicalInputs.extractDocument(context, uri, maxChars) }
         if (doc.skippedPages > 0) {
           skippedNotes += "${doc.title}: ${doc.skippedPages} page(s) without a text layer skipped"
@@ -331,6 +401,7 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
               )
             }
           }
+          withContext(Dispatchers.IO) { kb.registerImportedFile(sha, ItemKind.TEXT, sourceId, null) }
           totalPassages += doc.passages.size
         } catch (t: Throwable) {
           // Never leave a half-indexed document behind.
@@ -340,7 +411,8 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
       }
       refreshSources()
       postNotice(
-        "Indexed $totalPassages passage(s) from ${uris.size} document(s)." +
+        "Indexed $totalPassages passage(s) from ${uris.size - duplicates} document(s)." +
+          (if (duplicates > 0) " Skipped $duplicates already imported." else "") +
           if (skippedNotes.isEmpty()) "" else " " + skippedNotes.joinToString("; ") + " (no OCR)."
       )
     }
@@ -358,17 +430,34 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
             "${emb.choice.label} has no vision encoder, so it cannot index images."
           )
       val maxSide = _uiState.value.settings.imageMaxSide
+      val hashes = withContext(Dispatchers.IO) { uris.map { MedicalInputs.sha256(context, it) } }
+      val fresh =
+        withContext(Dispatchers.IO) {
+          val seen = HashSet<String>()
+          uris.indices.filter { i -> seen.add(hashes[i]) && kb.findImportedFile(hashes[i]) == null }
+        }
+      val duplicates = uris.size - fresh.size
+      if (fresh.isEmpty()) {
+        postNotice("All $duplicates image(s) were already imported; nothing to add.")
+        return@launchJob
+      }
       val sourceId = withContext(Dispatchers.IO) { kb.addSource(ItemKind.IMAGE, cleanLabel, null) }
       try {
         MedicalEngineCoordinator.withEmbedder(context, emb.spec(ignoreMemory())) { handle ->
-          for ((i, uri) in uris.withIndex()) {
+          for ((n, i) in fresh.withIndex()) {
             MedicalEngineCoordinator.checkActive()
-            val bitmap = MedicalInputs.decodeImage(context, uri)
+            val bitmap = MedicalInputs.decodeImage(context, uris[i])
             val stored = MedicalInputs.limitResolution(bitmap, 1024)
             val file = MedicalInputs.saveReferenceImage(stored, kb.imageDir)
             val vector = handle.embedImage(ImageUtils.encodeTga(MedicalInputs.limitResolution(stored, maxSide)))
-            kb.addItem(sourceId, ItemKind.IMAGE, i, null, cleanLabel, file.absolutePath, imageKey, vector)
-            setProgress("Indexing image ${i + 1}/${uris.size}", (i + 1f) / uris.size)
+            kb.inTransaction {
+              kb.addItem(
+                sourceId, ItemKind.IMAGE, n, null, cleanLabel, file.absolutePath, imageKey, vector,
+                ItemMetadata(labelOrigin = LabelOrigin.USER),
+              )
+              kb.registerImportedFile(hashes[i], ItemKind.IMAGE, sourceId, null)
+            }
+            setProgress("Indexing image ${n + 1}/${fresh.size}", (n + 1f) / fresh.size)
           }
         }
       } catch (t: Throwable) {
@@ -376,7 +465,10 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
         throw t
       }
       refreshSources()
-      postNotice("Added ${uris.size} reference image(s) labelled \"$cleanLabel\".")
+      postNotice(
+        "Added ${fresh.size} reference image(s) labelled \"$cleanLabel\"." +
+          if (duplicates > 0) " Skipped $duplicates already imported." else ""
+      )
     }
   }
 
@@ -422,50 +514,339 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Internals
+  // Knowledge packs (bulk ZIP import)
 
-  private class ActiveEmbedding(
-    val choice: EmbeddingChoice,
-    val facts: EmbeddingModelFacts,
-    val settings: MedicalAiSettings,
-  ) {
-    private val fileTag = "${File(choice.path).name}:${File(choice.path).length()}"
-
-    /** Vision tokens per image actually used (explicit, so vectors are reproducible). */
-    val visionTokens: Int? =
-      if (!facts.supportsVision) null
-      else {
-        val max = facts.maxVisionTokenBudget
-        when {
-          settings.embeddingVisionTokens > 0 && max > 0 -> minOf(settings.embeddingVisionTokens, max)
-          settings.embeddingVisionTokens > 0 -> settings.embeddingVisionTokens
-          max > 0 -> max
-          else -> null
+  /** Pass 1: validates the archive and builds the review list. Nothing is imported yet. */
+  fun scanKnowledgePack(uri: Uri) {
+    val pack = _uiState.value.pack
+    if (pack.running) return postNotice("A knowledge pack is already being imported.")
+    if (pack.scanning) return
+    // Keep read access for the background worker (and for Retry) until the summary is dismissed.
+    try {
+      context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (e: SecurityException) {
+      Log.w(TAG, "No persistable permission for the pack: ${e.message}")
+    }
+    scanJob =
+      viewModelScope.launch {
+        _uiState.update { it.copy(pack = it.pack.copy(scanning = true, scanEntries = 0, review = null)) }
+        try {
+          val (name, size) = withContext(Dispatchers.IO) { nameAndSize(uri) }
+          if (size != null && size > MAX_ARCHIVE_BYTES) {
+            throw PackRejectedException(
+              "The archive is ${size / (1024 * 1024)} MB; the limit is ${MAX_ARCHIVE_BYTES / (1024 * 1024)} MB."
+            )
+          }
+          val result =
+            withContext(Dispatchers.IO) {
+              val scope = this
+              val input = context.contentResolver.openInputStream(uri) ?: throw IOException("Cannot open $name.")
+              input.buffered(64 * 1024).use { stream ->
+                KnowledgePackScanner().scan(
+                  stream,
+                  name,
+                  isCancelled = { !scope.isActive },
+                  onProgress = { n ->
+                    if (n % 25 == 0) _uiState.update { it.copy(pack = it.pack.copy(scanEntries = n)) }
+                  },
+                )
+              }
+            }
+          if (result.documents.isEmpty() && result.images.isEmpty()) {
+            releasePackPermission(uri.toString())
+            showError(
+              "Nothing to import",
+              "${result.archiveName} has no supported files (TXT, MD, CSV, JSON, PDF, JPG, PNG, WebP)." +
+                if (result.skipped.isEmpty()) "" else " ${result.skipped.size} file(s) were skipped.",
+            )
+            return@launch
+          }
+          _uiState.update {
+            it.copy(
+              pack =
+                it.pack.copy(
+                  review =
+                    PackReview(
+                      archiveUri = uri.toString(),
+                      archiveName = result.archiveName,
+                      archiveSizeBytes = size,
+                      scan = result,
+                      images = result.images.map { e -> ReviewImage(e) },
+                      documents = result.documents.map { e -> ReviewDocument(e) },
+                    )
+                )
+            )
+          }
+        } catch (e: CancellationException) {
+          releasePackPermission(uri.toString())
+        } catch (e: PackRejectedException) {
+          releasePackPermission(uri.toString())
+          showError("Knowledge pack refused", e.message.orEmpty())
+        } catch (e: IOException) {
+          releasePackPermission(uri.toString())
+          showError("Cannot read the knowledge pack", e.message ?: e.javaClass.simpleName)
+        } catch (e: SecurityException) {
+          showError("Cannot read the knowledge pack", "Access to the file was denied.")
+        } finally {
+          _uiState.update { it.copy(pack = it.pack.copy(scanning = false)) }
         }
       }
-
-    val textKey: String = "$fileTag|tp=${settings.useTaskPrompts}"
-    val imageKey: String? = if (facts.supportsVision) "$fileTag|vt=${visionTokens ?: "default"}" else null
-
-    fun spec(ignoreMemory: Boolean) =
-      EmbedderSpec(
-        modelName = choice.label,
-        modelPath = choice.path,
-        accelerator = settings.embeddingAccelerator,
-        maxInputTokens = settings.embeddingMaxInputTokens,
-        visionTokensPerImage = visionTokens,
-        ignoreMemoryCheck = ignoreMemory,
-      )
   }
 
-  private fun currentEmbedding(): ActiveEmbedding? {
+  fun cancelScan() {
+    scanJob?.cancel()
+  }
+
+  fun dismissPackReview() {
+    val review = _uiState.value.pack.review ?: return
+    releasePackPermission(review.archiveUri)
+    _uiState.update { it.copy(pack = it.pack.copy(review = null)) }
+  }
+
+  fun setPackImageLabel(index: Int, label: String) = updateReview { r ->
+    r.copy(
+      images =
+        r.images.mapIndexed { i, img ->
+          if (i != index) img
+          else img.copy(entry = img.entry.copy(label = label.take(200), labelOrigin = LabelOrigin.USER))
+        }
+    )
+  }
+
+  fun setPackImageIncluded(index: Int, include: Boolean) = updateReview { r ->
+    r.copy(images = r.images.mapIndexed { i, img -> if (i == index) img.copy(include = include) else img })
+  }
+
+  fun setPackDocumentIncluded(index: Int, include: Boolean) = updateReview { r ->
+    r.copy(documents = r.documents.mapIndexed { i, d -> if (i == index) d.copy(include = include) else d })
+  }
+
+  fun setAllPackImagesIncluded(include: Boolean) = updateReview { r ->
+    r.copy(images = r.images.map { it.copy(include = include) })
+  }
+
+  fun setAllPackDocumentsIncluded(include: Boolean) = updateReview { r ->
+    r.copy(documents = r.documents.map { it.copy(include = include) })
+  }
+
+  fun setPackUnverifiedOnly(value: Boolean) = updateReview { it.copy(unverifiedOnly = value) }
+
+  /** Writes the reviewed plan and hands it to the background worker. */
+  fun startPackImport() {
+    val review = _uiState.value.pack.review ?: return
+    if (_uiState.value.pack.running) return postNotice("A knowledge pack is already being imported.")
+    if (review.selectedDocuments + review.selectedImages == 0) return postNotice("Select at least one file to import.")
+    if (review.blankLabels > 0) {
+      return postNotice("${review.blankLabels} selected image(s) have an empty label. Enter a label or deselect them.")
+    }
+    val emb =
+      currentEmbedding()
+        ?: return showError(
+          "Model not available",
+          _uiState.value.embeddingProblem ?: "Select an embedding model in the Medical AI settings first.",
+        )
+    if (review.selectedImages > 0 && emb.imageKey == null) {
+      return showError(
+        "Incompatible model",
+        "${emb.choice.label} has no vision encoder, so it cannot index reference images. Deselect the " +
+          "images or choose a text-vision embedding model in Settings.",
+      )
+    }
+    viewModelScope.launch {
+      try {
+        val plan =
+          ImportPlan(
+            planId = UUID.randomUUID().toString(),
+            archiveUri = review.archiveUri,
+            archiveName = review.archiveName,
+            embeddingName = emb.choice.name,
+            embeddingLabel = emb.choice.label,
+            embeddingPath = emb.choice.path,
+            documents = review.documents.filter { it.include }.map { ImportPlanItem.from(it.entry) },
+            images = review.images.filter { it.include }.map { ImportPlanItem.from(it.entry) },
+            skippedInScan = review.scan.skipped.size,
+            createdAt = System.currentTimeMillis(),
+          )
+        withContext(Dispatchers.IO) { packStore.savePlan(plan) }
+        // A finished summary of an earlier pack is replaced by this import.
+        _uiState.value.pack.summary?.let { dismissSummaryFiles(it.planId, keepPermissionFor = review.archiveUri) }
+        KnowledgePackImportWorker.enqueue(context, plan.planId)
+        _uiState.update {
+          it.copy(
+            pack =
+              it.pack.copy(
+                review = null,
+                summary = null,
+                running = true,
+                runningArchive = plan.archiveName,
+                progress = PackImportProgress(total = plan.documents.size + plan.images.size),
+              )
+          )
+        }
+      } catch (e: Exception) {
+        showError("Could not start the import", e.message ?: e.javaClass.simpleName)
+      }
+    }
+  }
+
+  fun cancelPackImport() {
+    KnowledgePackImportWorker.cancel(context)
+  }
+
+  /** Runs the same plan again; files that were already imported are recognised by hash and skipped. */
+  fun retryPackImport() {
+    val summary = _uiState.value.pack.summary ?: return
+    if (_uiState.value.pack.running) return
+    viewModelScope.launch {
+      val plan = withContext(Dispatchers.IO) { packStore.loadPlan(summary.planId) }
+      if (plan == null) {
+        showError("Cannot retry", "The import plan is no longer available. Import the knowledge pack again.")
+        return@launch
+      }
+      packPrefs.edit().remove(PREF_DISMISSED_PLAN).apply()
+      KnowledgePackImportWorker.enqueue(context, plan.planId)
+      _uiState.update {
+        it.copy(
+          pack =
+            it.pack.copy(
+              summary = null,
+              running = true,
+              runningArchive = plan.archiveName,
+              progress = PackImportProgress(total = plan.documents.size + plan.images.size),
+            )
+        )
+      }
+    }
+  }
+
+  fun dismissPackSummary() {
+    val summary = _uiState.value.pack.summary ?: return
+    viewModelScope.launch { dismissSummaryFiles(summary.planId, keepPermissionFor = null) }
+    _uiState.update { it.copy(pack = it.pack.copy(summary = null)) }
+  }
+
+  private suspend fun dismissSummaryFiles(planId: String, keepPermissionFor: String?) {
+    val plan = withContext(Dispatchers.IO) { packStore.loadPlan(planId) }
+    if (plan != null && plan.archiveUri != keepPermissionFor) releasePackPermission(plan.archiveUri)
+    withContext(Dispatchers.IO) { packStore.delete(planId) }
+    packPrefs.edit().putString(PREF_DISMISSED_PLAN, planId).apply()
+  }
+
+  private fun observePackImport() {
+    viewModelScope.launch {
+      WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWorkFlow(KnowledgePackImportWorker.UNIQUE_WORK_NAME)
+        .collect { infos -> onPackWorkInfo(infos.lastOrNull()) }
+    }
+  }
+
+  private suspend fun onPackWorkInfo(info: WorkInfo?) {
+    if (info == null) return
+    val planId =
+      info.tags.firstOrNull { it.startsWith(KnowledgePackImportWorker.TAG_PLAN_PREFIX) }
+        ?.removePrefix(KnowledgePackImportWorker.TAG_PLAN_PREFIX)
+    val previous = lastWorkState
+    lastWorkState = info.state
+    if (!info.state.isFinished) {
+      val d = info.progress
+      val plan = planId?.let { withContext(Dispatchers.IO) { packStore.loadPlan(it) } }
+      _uiState.update {
+        it.copy(
+          pack =
+            it.pack.copy(
+              running = true,
+              runningArchive = plan?.archiveName ?: it.pack.runningArchive,
+              progress =
+                if (d.keyValueMap.isEmpty()) it.pack.progress
+                else
+                  PackImportProgress(
+                    phase = d.getString(KnowledgePackImportWorker.P_PHASE) ?: KnowledgePackImportWorker.PHASE_PREPARING,
+                    done = d.getInt(KnowledgePackImportWorker.P_DONE, 0),
+                    total = d.getInt(KnowledgePackImportWorker.P_TOTAL, it.pack.progress.total),
+                    documents = d.getInt(KnowledgePackImportWorker.P_DOCUMENTS, 0),
+                    passages = d.getInt(KnowledgePackImportWorker.P_PASSAGES, 0),
+                    images = d.getInt(KnowledgePackImportWorker.P_IMAGES, 0),
+                    duplicates = d.getInt(KnowledgePackImportWorker.P_DUPLICATES, 0),
+                    resumed = d.getInt(KnowledgePackImportWorker.P_RESUMED, 0),
+                    failed = d.getInt(KnowledgePackImportWorker.P_FAILED, 0),
+                    current = d.getString(KnowledgePackImportWorker.P_CURRENT).orEmpty(),
+                  ),
+            )
+        )
+      }
+      // Imported items become searchable as they are committed.
+      if (d.getInt(KnowledgePackImportWorker.P_DONE, 0) % 10 == 0) refreshSources()
+      return
+    }
+    val dismissed = packPrefs.getString(PREF_DISMISSED_PLAN, null)
+    val summary =
+      if (planId == null || planId == dismissed) null
+      else
+        withContext(Dispatchers.IO) { packStore.loadSummary(planId) }
+          ?: withContext(Dispatchers.IO) { packStore.loadPlan(planId) }?.let { plan ->
+            // The worker could not write a summary (e.g. it was stopped before starting).
+            ImportSummary(
+              planId = planId,
+              archiveName = plan.archiveName,
+              outcome =
+                if (info.state == WorkInfo.State.CANCELLED) ImportSummary.OUTCOME_CANCELLED
+                else ImportSummary.OUTCOME_FAILED,
+              documentsImported = 0,
+              passagesIndexed = 0,
+              imagesImported = 0,
+              duplicatesSkipped = 0,
+              alreadyImportedFromThisPack = 0,
+              failedFiles = 0,
+              skippedInScan = plan.skippedInScan,
+              failures = emptyList(),
+              fatalError = if (info.state == WorkInfo.State.FAILED) "The import stopped unexpectedly." else null,
+              finishedAt = System.currentTimeMillis(),
+            )
+          }
+    _uiState.update { it.copy(pack = it.pack.copy(running = false, summary = summary)) }
+    if (previous == null || !previous.isFinished) refreshSources()
+  }
+
+  private fun updateReview(transform: (PackReview) -> PackReview) =
+    _uiState.update { s -> s.pack.review?.let { s.copy(pack = s.pack.copy(review = transform(it))) } ?: s }
+
+  private fun nameAndSize(uri: Uri): Pair<String, Long?> {
+    var name: String? = null
+    var size: Long? = null
+    context.contentResolver
+      .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+      ?.use { c ->
+        if (c.moveToFirst()) {
+          if (!c.isNull(0)) name = c.getString(0)
+          if (!c.isNull(1)) size = c.getLong(1)
+        }
+      }
+    return (name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "knowledge-pack.zip") to size
+  }
+
+  private fun releasePackPermission(uriString: String) {
+    try {
+      context.contentResolver.releasePersistableUriPermission(
+        Uri.parse(uriString),
+        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+      )
+    } catch (ignored: SecurityException) {}
+  }
+
+  private fun showError(title: String, message: String) =
+    _uiState.update { it.copy(error = MedicalUiError(title, message, canOverride = false)) }
+
+  // ---------------------------------------------------------------------------------------------
+  // Internals
+
+  private fun currentEmbedding(): EmbeddingProfile? {
     val s = _uiState.value
     val choice = s.embeddingChoices.firstOrNull { it.name == s.settings.embeddingModelName } ?: return null
     val facts = s.embeddingFacts ?: return null
-    return ActiveEmbedding(choice, facts, s.settings)
+    return EmbeddingProfile(choice, facts, s.settings)
   }
 
-  private fun requireEmbedding(): ActiveEmbedding =
+  private fun requireEmbedding(): EmbeddingProfile =
     currentEmbedding()
       ?: throw MissingModelException(
         _uiState.value.embeddingProblem
@@ -651,7 +1032,15 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
           "this does NOT mean the attached image shows the same finding):"
       )
       for (m in images) {
-        appendLine("- \"${m.hit.text.orEmpty()}\" (cosine similarity ${"%.2f".format(m.hit.cosineSimilarity)})")
+        val provenance =
+          when (m.hit.effectiveLabelOrigin) {
+            LabelOrigin.DERIVED -> "unverified label guessed from a file name"
+            LabelOrigin.MANIFEST -> "label from a knowledge-pack manifest"
+            LabelOrigin.USER -> "label entered by the user"
+          }
+        appendLine(
+          "- \"${m.hit.text.orEmpty()}\" ($provenance; cosine similarity ${"%.2f".format(m.hit.cosineSimilarity)})"
+        )
       }
       appendLine()
     }
@@ -728,12 +1117,11 @@ class MedicalAiViewModel @Inject constructor(@ApplicationContext private val con
       }
   }
 
-  override fun onCleared() {
-    kb.close()
-    super.onCleared()
-  }
-
   companion object {
+    /** Upper bound on the archive file itself (contents are bounded separately by [PackLimits]). */
+    const val MAX_ARCHIVE_BYTES = 4L * 1024 * 1024 * 1024
+    private const val PREF_DISMISSED_PLAN = "dismissed_plan"
+
     val SYSTEM_PROMPT =
       """
       You are an offline medical-image and biomedical-literature assistant inside a research and education app. You are not a medical device and you do not diagnose.

@@ -18,10 +18,12 @@ package com.google.ai.edge.gallery.customtasks.medicalai
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileOutputStream
@@ -42,6 +44,8 @@ object MedicalInputs {
   private const val MAX_PASSAGES_PER_DOCUMENT = 3000
   /** Decoded images are capped so a 50 MP photo cannot exhaust the Java heap. */
   private const val MAX_DECODE_SIDE = 2048
+  /** Images whose header claims more pixels than this are refused before decoding (image bombs). */
+  const val MAX_SOURCE_PIXELS = 150L * 1000 * 1000
 
   fun displayName(context: Context, uri: Uri): String {
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -67,26 +71,11 @@ object MedicalInputs {
           "Reading PDF text needs Android 15 or newer. Convert the PDF to .txt and add that instead."
         )
       }
-      val result = mutableListOf<Pair<String, Int?>>()
       val pfd =
         context.contentResolver.openFileDescriptor(uri, "r")
           ?: throw UnsupportedInputException("Cannot open $name.")
-      try {
-        PdfRenderer(pfd).use { renderer ->
-          for (i in 0 until renderer.pageCount) {
-            renderer.openPage(i).use { page ->
-              val text = page.textContents.joinToString("\n") { it.text }.trim()
-              if (text.isEmpty()) skipped++ else result += text to (i + 1)
-            }
-          }
-        }
-      } catch (e: SecurityException) {
-        throw UnsupportedInputException("$name is password-protected or encrypted.", e)
-      } catch (e: java.io.IOException) {
-        throw UnsupportedInputException("$name is not a readable PDF: ${e.message}", e)
-      } finally {
-        pfd.close()
-      }
+      val (result, skippedPages) = readPdfPages(pfd, name)
+      skipped = skippedPages
       pages = result
     } else {
       val looksTextual =
@@ -119,6 +108,67 @@ object MedicalInputs {
       pages = listOf(String(bytes, Charsets.UTF_8) to null)
     }
 
+    return toPassages(name, pages, skipped, isPdf, maxPassageChars)
+  }
+
+  /**
+   * Same as [extractDocument] for a file already validated and copied into the app's private cache
+   * (knowledge-pack import). [kind] comes from the archive scan, which checked the magic bytes.
+   */
+  fun extractDocumentFile(file: File, name: String, kind: PackFileKind, maxPassageChars: Int): ExtractedDocument {
+    return when (kind) {
+      PackFileKind.PDF_DOCUMENT -> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+          throw UnsupportedInputException("Reading PDF text needs Android 15 or newer.")
+        }
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        val (pages, skipped) = readPdfPages(pfd, name)
+        toPassages(name, pages, skipped, isPdf = true, maxPassageChars)
+      }
+      PackFileKind.TEXT_DOCUMENT -> {
+        if (file.length() > MAX_TEXT_BYTES) {
+          throw UnsupportedInputException("$name is larger than 8 MB of text; split it first.")
+        }
+        val text = file.readBytes().toString(Charsets.UTF_8).removePrefix("\uFEFF")
+        toPassages(name, listOf(text to null), 0, isPdf = false, maxPassageChars)
+      }
+      PackFileKind.IMAGE -> throw UnsupportedInputException("$name is an image, not a document.")
+    }
+  }
+
+  /** Reads the text layer of every page; closes [pfd]. Returns (page text, 1-based page) + skipped. */
+  @Suppress("NewApi") // Callers check for Android 15 (PdfRenderer.Page.getTextContents).
+  private fun readPdfPages(pfd: ParcelFileDescriptor, name: String): Pair<List<Pair<String, Int?>>, Int> {
+    val result = mutableListOf<Pair<String, Int?>>()
+    var skipped = 0
+    try {
+      PdfRenderer(pfd).use { renderer ->
+        for (i in 0 until renderer.pageCount) {
+          renderer.openPage(i).use { page ->
+            val text = page.textContents.joinToString("\n") { it.text }.trim()
+            if (text.isEmpty()) skipped++ else result += text to (i + 1)
+          }
+        }
+      }
+    } catch (e: SecurityException) {
+      throw UnsupportedInputException("$name is password-protected or encrypted.", e)
+    } catch (e: java.io.IOException) {
+      throw UnsupportedInputException("$name is not a readable PDF: ${e.message}", e)
+    } finally {
+      try {
+        pfd.close()
+      } catch (ignored: java.io.IOException) {}
+    }
+    return result to skipped
+  }
+
+  private fun toPassages(
+    name: String,
+    pages: List<Pair<String, Int?>>,
+    skipped: Int,
+    isPdf: Boolean,
+    maxPassageChars: Int,
+  ): ExtractedDocument {
     val passages = mutableListOf<DocumentPassage>()
     for ((text, page) in pages) {
       for (chunk in chunkText(text, maxPassageChars)) {
@@ -200,6 +250,45 @@ object MedicalInputs {
       throw UnsupportedInputException("The image is too large to decode on this device.", null)
     }
   }
+
+  /**
+   * Decodes an image file from the app's private cache. The header is checked first, so a small
+   * file that claims an enormous resolution (an image bomb) is refused without allocating it, and
+   * large images are subsampled while decoding.
+   */
+  fun decodeImageFile(file: File, maxSide: Int = MAX_DECODE_SIDE): Bitmap {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0) throw UnsupportedInputException("Not a decodable image.")
+    if (w.toLong() * h > MAX_SOURCE_PIXELS) {
+      throw UnsupportedInputException("Image is ${w}x$h pixels, above the ${MAX_SOURCE_PIXELS / 1_000_000} MP limit.")
+    }
+    try {
+      val source = ImageDecoder.createSource(file)
+      return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        val longest = max(info.size.width, info.size.height)
+        if (longest > maxSide) {
+          val scale = maxSide.toFloat() / longest
+          decoder.setTargetSize(
+            (info.size.width * scale).roundToInt().coerceAtLeast(1),
+            (info.size.height * scale).roundToInt().coerceAtLeast(1),
+          )
+        }
+      }
+    } catch (e: OutOfMemoryError) {
+      throw UnsupportedInputException("The image is too large to decode on this device.", null)
+    } catch (e: Exception) {
+      throw UnsupportedInputException("Could not decode the image (${e.message}).", e)
+    }
+  }
+
+  /** SHA-256 of the bytes behind [uri], streamed (used to skip files that were already imported). */
+  fun sha256(context: Context, uri: Uri): String =
+    context.contentResolver.openInputStream(uri)?.use { Sha256.of(it) }
+      ?: throw UnsupportedInputException("Cannot open ${displayName(context, uri)}.")
 
   /** Scales [bitmap] so its longest side is at most [maxSide] pixels (never upscales). */
   fun limitResolution(bitmap: Bitmap, maxSide: Int): Bitmap {

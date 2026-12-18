@@ -33,6 +33,23 @@ jobs:
             -Pbiomed.applicationIdSuffix=.medical \
             "-Pbiomed.appLabel=BioMed Medical AI"
 
+      - name: Unit tests (knowledge-pack import, path safety, manifests)
+        working-directory: Android/src
+        run: |
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace \
+            -Pbiomed.applicationIdSuffix=.medical \
+            "-Pbiomed.appLabel=BioMed Medical AI" \
+            --tests 'com.google.ai.edge.gallery.customtasks.medicalai.*'
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: Android/src/app/build/reports/tests/
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

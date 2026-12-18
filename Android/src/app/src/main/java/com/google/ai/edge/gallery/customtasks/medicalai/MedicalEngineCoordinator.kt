@@ -201,6 +201,14 @@ object MedicalEngineCoordinator {
     withContext(Dispatchers.IO) { mutex.withLock { closeAllLocked() } }
   }
 
+  /**
+   * Closes the embedding engine if it is the resident one (background imports call this when they
+   * finish, so a generator the user kept loaded is left alone).
+   */
+  suspend fun releaseEmbedder() {
+    withContext(Dispatchers.IO) { mutex.withLock { if (embedder != null) closeAllLocked() } }
+  }
+
   /** Reads model metadata without creating an engine (cheap; no weights are loaded). */
   fun inspectEmbeddingModel(modelPath: String): EmbeddingModelFacts {
     if (!File(modelPath).isFile) throw MissingModelException("Model file not found: $modelPath")
@@ -429,7 +437,7 @@ object MedicalEngineCoordinator {
         lastError = t
         try {
           engine?.close()
-        } catch (_: Throwable) {}
+        } catch (ignored: Throwable) {}
         Log.w(TAG, "Embedding engine init on ${accel.label} failed", t)
         if (accel == Accelerator.GPU) {
           note =
@@ -515,7 +523,7 @@ object MedicalEngineCoordinator {
         lastError = t
         try {
           engine?.close()
-        } catch (_: Throwable) {}
+        } catch (ignored: Throwable) {}
         val label = if (spec.enableVision) "${main.label}/vision ${vision.label}" else main.label
         failures += "$label: ${shortMessage(t)}"
         Log.w(TAG, "Generator init on $label failed", t)

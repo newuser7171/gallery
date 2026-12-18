@@ -48,3 +48,6 @@ class IndexMismatchException(message: String) : MedicalAiException("Re-index req
 /** A document or image could not be read. */
 class UnsupportedInputException(message: String, cause: Throwable? = null) :
   MedicalAiException("Unsupported input", message, cause)
+
+/** Not enough free storage to import (checked before any file is written). */
+class InsufficientStorageException(message: String) : MedicalAiException("Not enough storage", message)

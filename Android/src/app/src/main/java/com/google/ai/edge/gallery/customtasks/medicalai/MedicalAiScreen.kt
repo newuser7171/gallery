@@ -447,6 +447,11 @@ private fun ImageMatchCard(m: ImageMatch) {
         maxLines = 2,
         overflow = TextOverflow.Ellipsis,
       )
+      LabelOriginBadge(m.hit.effectiveLabelOrigin)
+      val credit = listOfNotNull(m.hit.creator, m.hit.license).joinToString(" · ")
+      if (credit.isNotEmpty()) {
+        Text(credit, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+      }
       Text(
         "Similarity %.3f".format(m.hit.cosineSimilarity),
         style = MaterialTheme.typography.labelSmall,
@@ -497,6 +502,10 @@ private fun KnowledgeTab(state: MedicalAiUiState, vm: MedicalAiViewModel) {
     rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
       vm.addReferenceImages(uris, label)
     }
+  val pickPack =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+      if (uri != null) vm.scanKnowledgePack(uri)
+    }
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
     contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
@@ -526,6 +535,9 @@ private fun KnowledgeTab(state: MedicalAiUiState, vm: MedicalAiViewModel) {
         }
       }
       }
+    }
+    item {
+      KnowledgePackCard(state.pack, onImport = { pickPack.launch(KNOWLEDGE_PACK_MIME_TYPES) }, vm = vm)
     }
     item {
       Card(modifier = Modifier.fillMaxWidth()) {
@@ -589,7 +601,8 @@ private fun KnowledgeTab(state: MedicalAiUiState, vm: MedicalAiViewModel) {
             Text(s.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val kind = if (s.kind == ItemKind.TEXT) "passages" else "images"
             val stale = if (s.staleCount > 0) " · ${s.staleCount} need re-index" else ""
-            Text("${s.itemCount} $kind$stale", style = MaterialTheme.typography.labelSmall)
+            val pack = if (s.fromKnowledgePack) " · knowledge pack" else ""
+            Text("${s.itemCount} $kind$stale$pack", style = MaterialTheme.typography.labelSmall)
           }
           IconButton(onClick = { pendingDelete = s }, enabled = !state.busy) {
             Icon(Icons.Outlined.Delete, contentDescription = "Delete ${s.title}")
@@ -597,6 +610,11 @@ private fun KnowledgeTab(state: MedicalAiUiState, vm: MedicalAiViewModel) {
         }
       }
     }
+  }
+  state.pack.review?.let { review ->
+    val embeddingLabel =
+      state.embeddingChoices.firstOrNull { it.name == state.settings.embeddingModelName }?.label
+    KnowledgePackReviewDialog(review, embeddingLabel, vm)
   }
   pendingDelete?.let { s ->
     AlertDialog(

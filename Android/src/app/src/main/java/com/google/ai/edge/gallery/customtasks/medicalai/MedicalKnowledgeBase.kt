@@ -42,7 +42,12 @@ data class KbSource(
   val itemCount: Int,
   val addedAt: Long,
   val staleCount: Int,
-)
+  /** Where it came from: a content URI, or `pack:<planId>...` for knowledge-pack imports. */
+  val origin: String? = null,
+) {
+  val fromKnowledgePack: Boolean
+    get() = origin?.startsWith(MedicalKnowledgeBase.PACK_ORIGIN_PREFIX) == true
+}
 
 /** One indexed item that a search can return. */
 data class KbHit(
@@ -55,7 +60,30 @@ data class KbHit(
   val imagePath: String?,
   /** Cosine similarity between L2-normalised embeddings, in [-1, 1]. Not a probability. */
   val cosineSimilarity: Float,
+  /** Provenance of an image label; null for items added before labels were tracked (user-typed). */
+  val labelOrigin: LabelOrigin? = null,
+  val sourceUrl: String? = null,
+  val creator: String? = null,
+  val license: String? = null,
+  /** Path inside the knowledge pack the item came from, if any. */
+  val relPath: String? = null,
+) {
+  /** Image labels without a recorded origin were typed by the user in the single-image flow. */
+  val effectiveLabelOrigin: LabelOrigin
+    get() = labelOrigin ?: LabelOrigin.USER
+}
+
+/** Optional per-item provenance (knowledge-pack imports and labelled reference images). */
+data class ItemMetadata(
+  val labelOrigin: LabelOrigin? = null,
+  val sourceUrl: String? = null,
+  val creator: String? = null,
+  val license: String? = null,
+  val relPath: String? = null,
 )
+
+/** A file already imported, found by its SHA-256 content hash. */
+data class KnownFile(val sha256: String, val kind: ItemKind, val sourceId: Long?, val origin: String?, val relPath: String?)
 
 /** An item whose vector must be (re)computed. */
 data class KbItemForEmbedding(
@@ -72,8 +100,14 @@ data class KbItemForEmbedding(
  * Every vector is tagged with the embedding "key" (model file + settings) that produced it, so
  * vectors from different models are never compared with each other.
  */
-class MedicalKnowledgeBase(context: Context) :
+class MedicalKnowledgeBase private constructor(context: Context) :
   SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+
+  init {
+    // The UI and the background import worker share this instance; WAL lets searches read while an
+    // import writes.
+    setWriteAheadLoggingEnabled(true)
+  }
 
   val rootDir: File = File(context.filesDir, "medical_ai").apply { mkdirs() }
   val imageDir: File = File(rootDir, "reference_images").apply { mkdirs() }
@@ -107,14 +141,107 @@ class MedicalKnowledgeBase(context: Context) :
            image_path TEXT,
            embed_key TEXT NOT NULL,
            dim INTEGER NOT NULL,
-           vector BLOB NOT NULL)"""
+           vector BLOB NOT NULL,
+           label_origin TEXT,
+           source_url TEXT,
+           creator TEXT,
+           license TEXT,
+           rel_path TEXT)"""
     )
     db.execSQL("CREATE INDEX items_kind_key ON items(kind, embed_key)")
     db.execSQL("CREATE INDEX items_source ON items(source_id)")
+    createImportedFilesTable(db)
   }
 
   override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-    // Version 1 is the first schema; nothing to migrate yet.
+    // Additive migrations only: existing sources, passages, images and vectors are kept.
+    if (oldVersion < 2) {
+      for (column in listOf("label_origin", "source_url", "creator", "license", "rel_path")) {
+        db.execSQL("ALTER TABLE items ADD COLUMN $column TEXT")
+      }
+      createImportedFilesTable(db)
+    }
+  }
+
+  private fun createImportedFilesTable(db: SQLiteDatabase) {
+    // Content hashes of imported files. Rows go away with their source, so a deleted document or
+    // image collection can be imported again.
+    db.execSQL(
+      """CREATE TABLE IF NOT EXISTS imported_files(
+           sha256 TEXT PRIMARY KEY,
+           kind TEXT NOT NULL,
+           source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE,
+           rel_path TEXT,
+           added_at INTEGER NOT NULL)"""
+    )
+    db.execSQL("CREATE INDEX IF NOT EXISTS imported_files_source ON imported_files(source_id)")
+  }
+
+  /** Returns the earlier import of a file with this content hash, or null. */
+  fun findImportedFile(sha256: String): KnownFile? =
+    readableDatabase
+      .rawQuery(
+        """SELECT f.sha256, f.kind, f.source_id, s.origin, f.rel_path FROM imported_files f
+           LEFT JOIN sources s ON s.id = f.source_id WHERE f.sha256 = ?""",
+        arrayOf(sha256),
+      )
+      .use { c ->
+        if (!c.moveToFirst()) null
+        else
+          KnownFile(
+            sha256 = c.getString(0),
+            kind = ItemKind.from(c.getString(1)),
+            sourceId = if (c.isNull(2)) null else c.getLong(2),
+            origin = c.getString(3),
+            relPath = c.getString(4),
+          )
+      }
+
+  /** Records a successfully imported file; returns false if the hash was already registered. */
+  fun registerImportedFile(sha256: String, kind: ItemKind, sourceId: Long, relPath: String?): Boolean {
+    val values =
+      ContentValues().apply {
+        put("sha256", sha256)
+        put("kind", kind.dbValue)
+        put("source_id", sourceId)
+        put("rel_path", relPath)
+        put("added_at", System.currentTimeMillis())
+      }
+    return writableDatabase.insertWithOnConflict("imported_files", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+  }
+
+  /**
+   * Deletes knowledge-pack documents that were interrupted (process killed) before their hash was
+   * registered, so a retry re-imports them instead of keeping a half-indexed copy.
+   */
+  fun deleteUnfinishedPackDocuments(originPrefix: String) {
+    val ids = mutableListOf<Long>()
+    readableDatabase
+      .rawQuery(
+        """SELECT s.id FROM sources s WHERE substr(s.origin, 1, ?) = ?
+           AND NOT EXISTS (SELECT 1 FROM imported_files f WHERE f.source_id = s.id)""",
+        arrayOf(originPrefix.length.toString(), originPrefix),
+      )
+      .use { c -> while (c.moveToNext()) ids += c.getLong(0) }
+    ids.forEach { deleteSource(it) }
+  }
+
+  fun findSourceByOrigin(origin: String): Long? =
+    readableDatabase
+      .rawQuery("SELECT id FROM sources WHERE origin = ? ORDER BY id LIMIT 1", arrayOf(origin))
+      .use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+
+  /** Runs [block] in one transaction (used to insert a batch of passages atomically). */
+  fun <T> inTransaction(block: () -> T): T {
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      val result = block()
+      db.setTransactionSuccessful()
+      return result
+    } finally {
+      db.endTransaction()
+    }
   }
 
   fun addSource(kind: ItemKind, title: String, origin: String?): Long {
@@ -137,6 +264,7 @@ class MedicalKnowledgeBase(context: Context) :
     imagePath: String?,
     embedKey: String,
     vector: FloatArray,
+    metadata: ItemMetadata? = null,
   ): Long {
     val values =
       ContentValues().apply {
@@ -149,6 +277,13 @@ class MedicalKnowledgeBase(context: Context) :
         put("embed_key", embedKey)
         put("dim", vector.size)
         put("vector", toBlob(vector))
+        if (metadata != null) {
+          put("label_origin", metadata.labelOrigin?.dbValue)
+          put("source_url", metadata.sourceUrl)
+          put("creator", metadata.creator)
+          put("license", metadata.license)
+          put("rel_path", metadata.relPath)
+        }
       }
     val id = writableDatabase.insertOrThrow("items", null, values)
     invalidate()
@@ -201,7 +336,8 @@ class MedicalKnowledgeBase(context: Context) :
         """SELECT s.id, s.kind, s.title, s.added_at, COUNT(i.id),
                   SUM(CASE WHEN i.kind = 'text' AND i.embed_key != ? THEN 1
                            WHEN i.kind = 'image' AND ? != '' AND i.embed_key != ? THEN 1
-                           ELSE 0 END)
+                           ELSE 0 END),
+                  s.origin
            FROM sources s LEFT JOIN items i ON i.source_id = s.id
            GROUP BY s.id ORDER BY s.added_at DESC""",
         arrayOf(textKey ?: "", imageKey ?: "", imageKey ?: ""),
@@ -216,6 +352,7 @@ class MedicalKnowledgeBase(context: Context) :
               addedAt = c.getLong(3),
               itemCount = c.getInt(4),
               staleCount = if (c.isNull(5)) 0 else c.getInt(5),
+              origin = c.getString(6),
             )
         }
       }
@@ -326,7 +463,8 @@ class MedicalKnowledgeBase(context: Context) :
     val out = mutableMapOf<Long, KbHit>()
     readableDatabase
       .rawQuery(
-        """SELECT i.id, i.source_id, s.title, i.kind, i.text, i.page, i.image_path
+        """SELECT i.id, i.source_id, s.title, i.kind, i.text, i.page, i.image_path,
+                  i.label_origin, i.source_url, i.creator, i.license, i.rel_path
            FROM items i JOIN sources s ON s.id = i.source_id WHERE i.id IN ($placeholders)""",
         ids.map { it.toString() }.toTypedArray(),
       )
@@ -343,6 +481,11 @@ class MedicalKnowledgeBase(context: Context) :
               page = if (c.isNull(5)) null else c.getInt(5),
               imagePath = c.getString(6),
               cosineSimilarity = 0f,
+              labelOrigin = LabelOrigin.fromDb(c.getString(7)),
+              sourceUrl = c.getString(8),
+              creator = c.getString(9),
+              license = c.getString(10),
+              relPath = c.getString(11),
             )
         }
       }
@@ -366,6 +509,13 @@ class MedicalKnowledgeBase(context: Context) :
 
   companion object {
     const val DB_NAME = "medical_ai_kb.db"
-    const val DB_VERSION = 1
+    const val DB_VERSION = 2
+    const val PACK_ORIGIN_PREFIX = "pack:"
+
+    @Volatile private var instance: MedicalKnowledgeBase? = null
+
+    /** Process-wide instance shared by the screen and the import worker (never closed). */
+    fun get(context: Context): MedicalKnowledgeBase =
+      instance ?: synchronized(this) { instance ?: MedicalKnowledgeBase(context).also { instance = it } }
   }
 }
