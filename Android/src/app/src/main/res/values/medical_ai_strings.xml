@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="medical_ai_task_label" translatable="false">Medical AI</string>
+  <string name="medical_ai_task_short_description" translatable="false">Offline medical image search, descriptions and document Q&amp;A</string>
+  <string name="medical_ai_task_description" translatable="false">Combines an embedding model (e.g. EmbeddingGemma BioMed Text-Vision) for semantic search over your own medical documents and reference images with a generative vision model (e.g. Gemma 4 E2B IT or MedGemma) for image descriptions and questions. Runs fully offline. Similarity scores measure embedding resemblance, not diagnostic confidence, and generated text is an unverified AI interpretation, not a diagnosis.</string>
+</resources>

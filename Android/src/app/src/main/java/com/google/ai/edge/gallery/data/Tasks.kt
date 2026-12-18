@@ -213,6 +213,8 @@ object BuiltInTaskId {
   const val VIDEO_MOMENT_FINDER = "video_moment_finder"
   const val DECISION_LAB = "decision_lab"
   const val LLM_XR_LANGUAGE_TEACHER = "llm_xr_language_teacher"
+  /** Offline multimodal medical RAG (embedding model + generative vision model). */
+  const val MEDICAL_AI = "medical_ai"
 }
 
 private val allLegacyTaskIds: Set<String> =

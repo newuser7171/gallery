@@ -34,7 +34,12 @@ val Model.isForTestOnly: Boolean
  * capabilities and whether it is restricted to the "Test it" task ([isForTestOnly]).
  */
 fun Model.getTargetTaskIdsForImportedModel(): Set<String> {
-  if (name.contains("embeddinggemma-biomed-text-vision-440m", ignoreCase = true)) {
+  // Imported embedding models (e.g. embeddinggemma-biomed-text-vision-440m.litertlm) are routed to
+  // Smart Album; the Medical AI task lists them in its own embedding-model picker.
+  if (
+    name.contains("embeddinggemma-biomed-text-vision-440m", ignoreCase = true) ||
+      name.contains("embedding", ignoreCase = true)
+  ) {
     return setOf(BuiltInTaskId.SMART_ALBUM)
   }
   if (isForTestOnly) {
@@ -46,6 +51,8 @@ fun Model.getTargetTaskIdsForImportedModel(): Set<String> {
     add(BuiltInTaskId.LLM_AGENT_CHAT)
     if (supportImage) {
       add(BuiltInTaskId.LLM_ASK_IMAGE)
+      // Vision-capable generative models (Gemma 4 E2B, MedGemma, ...) can drive Medical AI.
+      add(BuiltInTaskId.MEDICAL_AI)
     }
     if (supportAudio) {
       add(BuiltInTaskId.LLM_ASK_AUDIO)

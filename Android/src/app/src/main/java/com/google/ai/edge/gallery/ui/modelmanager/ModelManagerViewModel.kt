@@ -295,6 +295,7 @@ private val PREDEFINED_LLM_TASK_ORDER =
     BuiltInTaskId.LLM_AGENT_CHAT,
     BuiltInTaskId.LLM_XR_LANGUAGE_TEACHER,
     BuiltInTaskId.SMART_ALBUM,
+    BuiltInTaskId.MEDICAL_AI,
     BuiltInTaskId.VIDEO_MOMENT_FINDER,
     BuiltInTaskId.MP_SCRAPBOOK,
     BuiltInTaskId.DECISION_LAB,
@@ -2657,6 +2658,13 @@ constructor(
                     val newConfigs = model.configs.toMutableList()
                     newConfigs.add(RESET_CONVERSATION_TURN_COUNT_CONFIG)
                     model.configs = newConfigs
+                  }
+                }
+                // Allowlisted vision LLMs (e.g. Gemma-4-E2B-it) are also offered in Medical AI.
+                if (BuiltInTaskId.LLM_ASK_IMAGE in taskTypes) {
+                  val medicalTask = curTasks.find { it.id == BuiltInTaskId.MEDICAL_AI }
+                  if (medicalTask != null && medicalTask.models.none { it.name == model.name }) {
+                    medicalTask.models.add(model)
                   }
                 }
               }

@@ -45,6 +45,11 @@ android {
         "REPLACE_WITH_YOUR_REDIRECT_SCHEME_IN_HUGGINGFACE_APP"
     manifestPlaceholders["applicationName"] = "com.google.ai.edge.gallery.GalleryApplication"
     manifestPlaceholders["appIcon"] = "@mipmap/ic_launcher"
+    // Optional: install next to an existing build signed with another key
+    // (e.g. -Pbiomed.applicationIdSuffix=.medical -Pbiomed.appLabel="BioMed Medical AI").
+    manifestPlaceholders["appLabel"] =
+        providers.gradleProperty("biomed.appLabel").orNull ?: "Edge Gallery"
+    providers.gradleProperty("biomed.applicationIdSuffix").orNull?.let { applicationIdSuffix = it }
 
     buildConfigField("String", "FEEDBACK_API_KEY", "\"\"")
 
@@ -151,8 +156,27 @@ dependencies {
 
 configurations.all { resolutionStrategy.force("org.jetbrains.kotlin:kotlin-metadata-jvm:2.4.0") }
 
+// Optional local-toolchain overrides for building on an ARM64 Android host (e.g. Termux), where
+// the Maven protoc artifact (glibc) cannot run. CI does not set these, so CI behaviour is
+// unchanged. When a host protoc is used, the protobuf-lite runtime must be >= the protoc version
+// (protobuf only guarantees runtime >= gencode compatibility).
+val hostProtocPath: String? = providers.gradleProperty("biomed.protocPath").orNull
+val hostProtobufRuntime: String? = providers.gradleProperty("biomed.protobufRuntime").orNull
+
+if (hostProtobufRuntime != null) {
+  configurations.all {
+    resolutionStrategy.force(
+      "com.google.protobuf:protobuf-javalite:$hostProtobufRuntime",
+      "com.google.protobuf:protobuf-kotlin-lite:$hostProtobufRuntime",
+    )
+  }
+}
+
 protobuf {
-  protoc { artifact = "com.google.protobuf:protoc:4.26.1" }
+  protoc {
+    if (hostProtocPath != null) path = hostProtocPath
+    else artifact = "com.google.protobuf:protoc:4.26.1"
+  }
   generateProtoTasks {
     all().forEach { task ->
       task.builtins {

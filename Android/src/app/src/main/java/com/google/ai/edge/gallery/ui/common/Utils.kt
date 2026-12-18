@@ -217,7 +217,8 @@ fun Context.createTempPictureUri(
 
   return FileProvider.getUriForFile(
     applicationContext,
-    "com.google.ai.edge.gallery.provider" /* {applicationId}.provider */,
+    // Derived from the package so renamed builds (e.g. com.biomed.gallery) resolve their provider.
+    "$packageName.provider" /* {applicationId}.provider */,
     tempFile,
   )
 }
